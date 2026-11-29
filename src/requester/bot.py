@@ -3,6 +3,8 @@
 import discord
 import logging
 import asyncio
+import re
+from typing import Optional
 from decouple import AutoConfig, Config, RepositoryEnv, UndefinedValueError
 from requests import get, post
 from .nicoVideo import NicoVideo
@@ -66,24 +68,41 @@ async def on_message(message: discord.Message):
     targetChannelId = int(config("REQBOT_WATCH_CHANNEL"))
     if (
         message.author != client.user
+        and not message.author.bot
         and isinstance(message.channel, discord.TextChannel)
         and message.channel.id == targetChannelId
     ):
-        video = NicoVideo(message.content)
+        try:
+            video = await asyncio.to_thread(NicoVideo, message.content)
+        except Exception as e:
+            logger.error(f"動画情報の取得に失敗しました: {e}")
+            await message.reply("⚠️ 動画情報の取得中にエラーが発生しました。しばらく経ってから再度お試しください。")
+            return
+
         if not video.isExists:
             if video.id != "sm0":
                 await message.add_reaction("\u2754")
             return
-            
-        # DBから設定を取得し、条件を検証する
-        settings = getSettings()
+
+        # DBから設定を取得し、条件を検証する (Fail-Closed: 設定取得失敗時は受付拒否)
+        settings = await asyncio.to_thread(getSettings)
+        if settings is None:
+            await message.reply("⚠️ 設定サーバーへの接続に失敗したため、現在リクエストを受け付けられません。")
+            return
+
         is_valid, reason = isValidRequest(video, settings)
         if not is_valid:
             # 条件に合わない場合は理由をリプライして終了
             await message.reply(f"⚠️ リクエストを受け付けられませんでした。\n理由: {reason}")
             return
 
-        postRequest(video)
+        try:
+            await asyncio.to_thread(postRequest, video)
+        except Exception as e:
+            logger.error(f"リクエスト送信に失敗しました: {e}")
+            await message.reply("⚠️ リクエストの登録に失敗しました。しばらく経ってから再度お試しください。")
+            return
+
         successEmbed = getSuccessEmbed(
             videoTitle=video.title or "（タイトル不明）",
             watchUrl=video.watchUrl or "",
@@ -107,8 +126,8 @@ def getSuccessEmbed(videoTitle: str, watchUrl: str, thumbnailUrl: str) -> discor
     result.set_footer(text="Powered by NUCOSen")
     return result
 
-def getSettings() -> dict:
-    """DBのAPIから設定を取得する"""
+def getSettings() -> Optional[dict]:
+    """DBのAPIから設定を取得する。失敗時は None を返す (Fail-Closed)。"""
     try:
         settings_uri = config("REQBOT_SETTINGS_URI", default="")
         if not settings_uri:
@@ -121,7 +140,7 @@ def getSettings() -> dict:
             else:
                 settings_uri = db_uri + "/config"
     except UndefinedValueError:
-        return {}
+        return None
         
     db_key_file = os.environ.get("REQBOT_DB_KEY_FILE")
     db_key = None
@@ -150,7 +169,7 @@ def getSettings() -> dict:
         return settings
     except Exception as e:
         logger.error(f"DBからの設定取得に失敗しました: {e}")
-        return {}
+        return None
 
 def isValidRequest(video: NicoVideo, settings: dict) -> tuple[bool, str]:
     """リクエストされた動画が条件を満たしているか検証する"""
@@ -378,7 +397,10 @@ async def nowplaying_cmd(ctx: discord.ApplicationContext):
             await ctx.respond("🎵 現在放送中の曲はありません。", ephemeral=True)
             return
             
-        video_id = item["videoId"]
+        video_id = str(item["videoId"])
+        if not re.fullmatch(r"[sn]m[0-9]+", video_id):
+            await ctx.respond("⚠️ 無効な動画IDが登録されています。", ephemeral=True)
+            return
         title = item.get("title", "（タイトル不明）")
         duration = item.get("duration", 0)
         remaining = item.get("remainingTime", 0)
@@ -435,9 +457,13 @@ async def queue_cmd(ctx: discord.ApplicationContext):
     }
     
     try:
+        import json
         from requests import get
-        query = '?h={\"\$orderby\": {\"priority\": -1, \"_id\": 1}}&max=10'
-        resp = await asyncio.to_thread(get, url=queue_uri + query, headers=headers, timeout=10)
+        params = {
+            "h": json.dumps({"$orderby": {"priority": -1, "_id": 1}}),
+            "max": 10,
+        }
+        resp = await asyncio.to_thread(get, url=queue_uri, headers=headers, params=params, timeout=10)
         resp.raise_for_status()
         queues = resp.json()
         
@@ -449,12 +475,16 @@ async def queue_cmd(ctx: discord.ApplicationContext):
         
         description_lines = []
         for index, item in enumerate(queues):
-            video_id = item["videoId"]
-            title = item.get("title", video_id)
-            if len(title) > 40:
-                title = title[:40] + "..."
+            video_id = str(item.get("videoId", ""))
+            raw_title = str(item.get("title") or video_id)
+            if len(raw_title) > 40:
+                raw_title = raw_title[:40] + "..."
+            safe_title = discord.utils.escape_markdown(raw_title).replace("[", "\\[").replace("]", "\\]").replace("(", "\\(").replace(")", "\\)")
             priority_str = "⭐ [優先] " if item.get("priority") else ""
-            description_lines.append(f"**{index + 1}.** {priority_str}[{title}](https://www.nicovideo.jp/watch/{video_id})")
+            if re.fullmatch(r"[sn]m[0-9]+", video_id):
+                description_lines.append(f"**{index + 1}.** {priority_str}[{safe_title}](https://www.nicovideo.jp/watch/{video_id})")
+            else:
+                description_lines.append(f"**{index + 1}.** {priority_str}{safe_title}")
             
         embed.description = "\n".join(description_lines)
         embed.set_footer(text=f"合計 {len(queues)} 件の待機曲があります。")

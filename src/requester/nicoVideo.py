@@ -22,9 +22,13 @@ class NicoVideo:
 
     def __post_init__(self):
         matched = self.idPattern.search(self.id)
-        self.id = matched.group() if matched else "sm0"
+        if not matched:
+            self.id = "sm0"
+            self.isExists = False
+            return
+        self.id = matched.group()
 
-        infoXml = get(self.infoApiPrefix + self.id, timeout=60)
+        infoXml = get(self.infoApiPrefix + self.id, timeout=15)
         infoXml.raise_for_status()
         thumbInfoTree = ET.fromstring(infoXml.content)
 
@@ -32,12 +36,13 @@ class NicoVideo:
         if not self.isExists:
             return
 
-        # NOTE - thumbInfoTree.find(x) MUST NOT be None.
-        self.title, self.watchUrl, self.thumbnailUrl, length_text = \
-            [
-                thumbInfoTree.find(path).text for path in  # type: ignore \
-                (".//title", ".//watch_url", ".//thumbnail_url", ".//length")
-            ]
+        elems = [
+            thumbInfoTree.find(path) for path in
+            (".//title", ".//watch_url", ".//thumbnail_url", ".//length")
+        ]
+        self.title, self.watchUrl, self.thumbnailUrl, length_text = [
+            elem.text if elem is not None else None for elem in elems
+        ]
             
         genre_elem = thumbInfoTree.find(".//genre")
         self.genre = genre_elem.text if genre_elem is not None else None
