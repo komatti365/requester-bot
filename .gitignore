@@ -161,3 +161,7 @@ cython_debug/
 
 .vscode/*
 private/*
+
+# Local AI agent instructions (private infra info)
+AGENTS.md
+
