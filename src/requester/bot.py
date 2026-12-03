@@ -1,16 +1,27 @@
 # NOTE : This program requires the 'message_content' intent.
 
-import discord
-import logging
 import asyncio
-import re
-from typing import Optional
-from decouple import AutoConfig, Config, RepositoryEnv, UndefinedValueError
-from requests import get, post
-from .nicoVideo import NicoVideo
+import json
+import logging
 import os
+import re
 import time
+from typing import Optional
+
+import discord
+from decouple import AutoConfig, Config, RepositoryEnv, UndefinedValueError
 from discord.ext import tasks
+from requests import get, post
+
+from .guild_store import (
+    DEFAULT_VIDEOINFO_TEMPLATE,
+    LOG_CATEGORIES,
+    GuildSettingsStore,
+    build_notification_send_kwargs,
+    fetch_latest_notification_id,
+    fetch_notifications_since,
+)
+from .nicoVideo import NicoVideo
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +36,8 @@ intents = discord.Intents.default()
 intents.message_content = True
 
 client = discord.Bot(intents=intents)
+guild_store = GuildSettingsStore(config)
+VIDEO_ID_PATTERN = re.compile(r"(?:sm|nm|ss)[0-9]+")
 
 
 # SECTION - イベント定義
@@ -45,8 +58,12 @@ async def on_ready():
     for line in logo:
         logger.info(line)
 
+    await asyncio.to_thread(guild_store.refresh, True)
+
     if not update_status_loop.is_running():
         update_status_loop.start()
+    if not poll_public_notifications_loop.is_running():
+        poll_public_notifications_loop.start()
 
 
 @client.event
@@ -66,11 +83,14 @@ async def on_message(message: discord.Message):
         message (discord.Message): 処理するメッセージオブジェクト
     """
     targetChannelId = int(config("REQBOT_WATCH_CHANNEL"))
+    is_target_channel = isinstance(message.channel, discord.TextChannel) and (
+        message.channel.id == targetChannelId
+        or guild_store.is_extra_request_channel(message.channel.id)
+    )
     if (
         message.author != client.user
         and not message.author.bot
-        and isinstance(message.channel, discord.TextChannel)
-        and message.channel.id == targetChannelId
+        and is_target_channel
     ):
         try:
             video = await asyncio.to_thread(NicoVideo, message.content)
@@ -340,6 +360,7 @@ async def fetch_nowplaying() -> dict | None:
 
 
 _last_video_id = None
+_last_notification_id: Optional[int] = None
 
 
 @tasks.loop(seconds=15)
@@ -373,7 +394,7 @@ async def update_status_loop():
             activity = discord.Activity(
                 type=discord.ActivityType.listening,
                 name=title,
-                timestamps={"start": int(start_time), "end": int(end_time)}
+                timestamps={"start": int(start_time * 1000), "end": int(end_time * 1000)}
             )
         else:
             activity = discord.Activity(
@@ -387,6 +408,68 @@ async def update_status_loop():
         logger.error(f"Failed to update status in loop: {e}")
 
 
+@tasks.loop(seconds=5)
+async def poll_public_notifications_loop():
+    """5秒ごとに公開通知イベントをポーリングし、ギルドごとの配信設定に従って送信する"""
+    global _last_notification_id
+    try:
+        await asyncio.to_thread(guild_store.refresh, False)
+
+        if _last_notification_id is None:
+            latest_id = await asyncio.to_thread(fetch_latest_notification_id, config)
+            if latest_id is None:
+                return
+            _last_notification_id = latest_id
+            return
+
+        events = await asyncio.to_thread(fetch_notifications_since, config, _last_notification_id)
+        if not events:
+            return
+
+        for ev in events:
+            raw_id = ev.get("_id")
+            if raw_id is not None and str(raw_id).isdigit():
+                _last_notification_id = max(_last_notification_id, int(str(raw_id)))
+
+            event_type = str(ev.get("eventType") or "").strip()
+            message = str(ev.get("message") or "")
+            raw_payload = ev.get("payload")
+            payload = None
+            if isinstance(raw_payload, dict):
+                payload = raw_payload
+            elif isinstance(raw_payload, str) and raw_payload.strip():
+                try:
+                    parsed = json.loads(raw_payload)
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                except Exception:
+                    payload = None
+
+            targets = guild_store.get_all_log_targets(event_type)
+            for guild_id, ch_id, route_cfg in targets:
+                try:
+                    channel = client.get_channel(int(ch_id))
+                    if channel is None:
+                        channel = await client.fetch_channel(int(ch_id))
+                    ch_guild = getattr(channel, "guild", None)
+                    if ch_guild is None or str(ch_guild.id) != str(guild_id):
+                        continue
+                    send_kwargs = build_notification_send_kwargs(
+                        event_type, message, payload, route_cfg, discord
+                    )
+                    await channel.send(**send_kwargs)
+                except Exception as send_err:
+                    logger.warning(
+                        "公開通知のDiscord送信に失敗しました (guild=%s, channel=%s, event=%s): %s",
+                        guild_id,
+                        ch_id,
+                        event_type,
+                        send_err,
+                    )
+    except Exception as e:
+        logger.error(f"Failed to poll public notifications: {e}")
+
+
 # SECTION - スラッシュコマンド定義
 
 @client.slash_command(name="nowplaying", description="現在放送中の動画を表示します")
@@ -398,7 +481,7 @@ async def nowplaying_cmd(ctx: discord.ApplicationContext):
             return
             
         video_id = str(item["videoId"])
-        if not re.fullmatch(r"[sn]m[0-9]+", video_id):
+        if not VIDEO_ID_PATTERN.fullmatch(video_id):
             await ctx.respond("⚠️ 無効な動画IDが登録されています。", ephemeral=True)
             return
         title = item.get("title", "（タイトル不明）")
@@ -457,7 +540,6 @@ async def queue_cmd(ctx: discord.ApplicationContext):
     }
     
     try:
-        import json
         from requests import get
         params = {
             "h": json.dumps({"$orderby": {"priority": -1, "_id": 1}}),
@@ -481,7 +563,7 @@ async def queue_cmd(ctx: discord.ApplicationContext):
                 raw_title = raw_title[:40] + "..."
             safe_title = discord.utils.escape_markdown(raw_title).replace("[", "\\[").replace("]", "\\]").replace("(", "\\(").replace(")", "\\)")
             priority_str = "⭐ [優先] " if item.get("priority") else ""
-            if re.fullmatch(r"[sn]m[0-9]+", video_id):
+            if VIDEO_ID_PATTERN.fullmatch(video_id):
                 description_lines.append(f"**{index + 1}.** {priority_str}[{safe_title}](https://www.nicovideo.jp/watch/{video_id})")
             else:
                 description_lines.append(f"**{index + 1}.** {priority_str}{safe_title}")
@@ -492,3 +574,434 @@ async def queue_cmd(ctx: discord.ApplicationContext):
     except Exception as e:
         logger.error(f"Failed to fetch queue: {e}")
         await ctx.respond("⚠️ キュー情報の取得に失敗しました。", ephemeral=True)
+
+
+# SECTION - 管理者用スラッシュコマンド定義
+
+
+def _is_guild_admin(ctx: discord.ApplicationContext) -> bool:
+    if ctx.guild is None or ctx.author is None:
+        return False
+    if getattr(ctx.guild, "owner_id", None) == getattr(ctx.author, "id", None):
+        return True
+    perms = getattr(ctx.author, "guild_permissions", None)
+    return bool(perms and perms.administrator)
+
+
+def _missing_bot_perms_warning(channel: discord.TextChannel, *, require_embed: bool = False, require_history: bool = False) -> str:
+    guild = getattr(channel, "guild", None)
+    me = getattr(guild, "me", None) if guild else None
+    if me is None:
+        return ""
+    perms = channel.permissions_for(me)
+    missing = []
+    if not getattr(perms, "view_channel", True):
+        missing.append("チャンネルを見る")
+    if not getattr(perms, "send_messages", True):
+        missing.append("メッセージを送信")
+    if require_embed and not getattr(perms, "embed_links", True):
+        missing.append("埋め込みリンク")
+    if require_history and not getattr(perms, "read_message_history", True):
+        missing.append("メッセージ履歴を読む")
+    if not missing:
+        return ""
+    return f"\n⚠️ 注意: Botに以下の権限が不足している可能性があります: {', '.join(missing)}"
+
+
+_CATEGORY_CHOICES = [
+    discord.OptionChoice(name=f"{label} ({key})", value=key)
+    for key, label in LOG_CATEGORIES.items()
+]
+_CATEGORY_CHOICES_WITH_ALL = [
+    discord.OptionChoice(name="すべてのカテゴリ (all)", value="all"),
+    *_CATEGORY_CHOICES,
+]
+_FORMAT_CHOICES = [
+    discord.OptionChoice(name="テキスト (text)", value="text"),
+    discord.OptionChoice(name="埋め込み Embed (embed)", value="embed"),
+]
+
+request_channel_group = client.create_group(
+    "request-channel",
+    "追加のリクエスト受付チャンネルを管理します（管理者のみ）",
+    default_member_permissions=discord.Permissions(administrator=True),
+    contexts={discord.InteractionContextType.guild},
+)
+
+
+@request_channel_group.command(name="add", description="リクエスト受付対象のチャンネルを追加します")
+async def request_channel_add(
+    ctx: discord.ApplicationContext,
+    channel: discord.Option(
+        discord.TextChannel,
+        "追加するテキストチャンネル（省略時はこのチャンネル）",
+        required=False,
+    ) = None,
+):
+    if not _is_guild_admin(ctx):
+        await ctx.respond("⚠️ このコマンドはサーバー管理者のみ実行できます。", ephemeral=True)
+        return
+
+    target = channel or ctx.channel
+    if not isinstance(target, discord.TextChannel) or target.guild.id != ctx.guild.id:
+        await ctx.respond("⚠️ 同じサーバー内のテキストチャンネルを指定してください。", ephemeral=True)
+        return
+
+    primary_id = int(config("REQBOT_WATCH_CHANNEL"))
+    if target.id == primary_id:
+        await ctx.respond(
+            f"ℹ️ {target.mention} は既にプライマリ監視チャンネル (`REQBOT_WATCH_CHANNEL`) として設定されています。",
+            ephemeral=True,
+        )
+        return
+
+    try:
+        added, channels = await asyncio.to_thread(
+            guild_store.add_request_channel, ctx.guild.id, target.id
+        )
+    except Exception as err:
+        logger.error("リクエストチャンネルの追加に失敗しました: %s", err)
+        await ctx.respond(f"⚠️ チャンネルの追加に失敗しました: {err}", ephemeral=True)
+        return
+
+    warn = _missing_bot_perms_warning(target, require_embed=True, require_history=True)
+    if added:
+        await ctx.respond(
+            f"✅ {target.mention} をリクエスト受付チャンネルに追加しました。（追加チャンネル数: {len(channels)}件）{warn}",
+            ephemeral=True,
+        )
+    else:
+        await ctx.respond(
+            f"ℹ️ {target.mention} は既に追加リクエストチャンネルに登録されています。{warn}",
+            ephemeral=True,
+        )
+
+
+@request_channel_group.command(name="remove", description="追加されたリクエスト受付チャンネルを解除します")
+async def request_channel_remove(
+    ctx: discord.ApplicationContext,
+    channel: discord.Option(
+        discord.TextChannel,
+        "解除するテキストチャンネル（省略時はこのチャンネル）",
+        required=False,
+    ) = None,
+):
+    if not _is_guild_admin(ctx):
+        await ctx.respond("⚠️ このコマンドはサーバー管理者のみ実行できます。", ephemeral=True)
+        return
+
+    target = channel or ctx.channel
+    if not isinstance(target, discord.TextChannel) or target.guild.id != ctx.guild.id:
+        await ctx.respond("⚠️ 同じサーバー内のテキストチャンネルを指定してください。", ephemeral=True)
+        return
+
+    primary_id = int(config("REQBOT_WATCH_CHANNEL"))
+    if target.id == primary_id:
+        await ctx.respond(
+            "⚠️ プライマリ監視チャンネル (`REQBOT_WATCH_CHANNEL`) はこのコマンドでは解除できません。nucosen-admin 側から変更してください。",
+            ephemeral=True,
+        )
+        return
+
+    try:
+        removed, channels = await asyncio.to_thread(
+            guild_store.remove_request_channel, ctx.guild.id, target.id
+        )
+    except Exception as err:
+        logger.error("リクエストチャンネルの削除に失敗しました: %s", err)
+        await ctx.respond(f"⚠️ チャンネルの解除に失敗しました: {err}", ephemeral=True)
+        return
+
+    if removed:
+        await ctx.respond(
+            f"✅ {target.mention} を追加リクエスト受付チャンネルから解除しました。（残り追加チャンネル数: {len(channels)}件）",
+            ephemeral=True,
+        )
+    else:
+        await ctx.respond(
+            f"ℹ️ {target.mention} は追加リクエスト受付チャンネルに登録されていません。",
+            ephemeral=True,
+        )
+
+
+@request_channel_group.command(name="list", description="現在のリクエスト受付チャンネル一覧を表示します")
+async def request_channel_list(ctx: discord.ApplicationContext):
+    if not _is_guild_admin(ctx):
+        await ctx.respond("⚠️ このコマンドはサーバー管理者のみ実行できます。", ephemeral=True)
+        return
+
+    await asyncio.to_thread(guild_store.refresh, True)
+    settings = guild_store.get_guild_settings(ctx.guild.id)
+    primary_id = str(config("REQBOT_WATCH_CHANNEL"))
+
+    embed = discord.Embed(title="📥 リクエスト受付チャンネル一覧", color=discord.Color.blue())
+    primary_ch = ctx.guild.get_channel(int(primary_id)) if primary_id.isdigit() else None
+    primary_text = f"{primary_ch.mention} (`{primary_id}`)" if primary_ch else f"<#{primary_id}> (`{primary_id}`)"
+    embed.add_field(name="プライマリ監視チャンネル (環境変数)", value=primary_text, inline=False)
+
+    extra_ids = settings.get("extra_channels", [])
+    if extra_ids:
+        lines = []
+        for cid in extra_ids:
+            ch = ctx.guild.get_channel(int(cid))
+            lines.append(f"• {ch.mention} (`{cid}`)" if ch else f"• <#{cid}> (`{cid}`)")
+        embed.add_field(name="追加リクエストチャンネル（管理者設定）", value="\n".join(lines), inline=False)
+    else:
+        embed.add_field(name="追加リクエストチャンネル（管理者設定）", value="（なし）", inline=False)
+
+    await ctx.respond(embed=embed, ephemeral=True)
+
+
+log_config_group = client.create_group(
+    "log-config",
+    "Botからの一般向けログ配信設定を管理します（管理者のみ）",
+    default_member_permissions=discord.Permissions(administrator=True),
+    contexts={discord.InteractionContextType.guild},
+)
+
+
+@log_config_group.command(name="set", description="ログカテゴリの送信先チャンネル・形式・有効/無効を設定します")
+async def log_config_set(
+    ctx: discord.ApplicationContext,
+    category: discord.Option(str, "ログカテゴリ", choices=_CATEGORY_CHOICES_WITH_ALL),
+    channel: discord.Option(discord.TextChannel, "送信先テキストチャンネル"),
+    format: discord.Option(str, "表示形式", choices=_FORMAT_CHOICES, required=False) = None,
+    enabled: discord.Option(bool, "有効にするか（省略時は有効）", required=False) = True,
+):
+    if not _is_guild_admin(ctx):
+        await ctx.respond("⚠️ このコマンドはサーバー管理者のみ実行できます。", ephemeral=True)
+        return
+
+    if not isinstance(channel, discord.TextChannel) or channel.guild.id != ctx.guild.id:
+        await ctx.respond("⚠️ 同じサーバー内のテキストチャンネルを指定してください。", ephemeral=True)
+        return
+
+    try:
+        routes = await asyncio.to_thread(
+            guild_store.set_log_route,
+            ctx.guild.id,
+            category,
+            channel_id=str(channel.id),
+            enabled=bool(enabled),
+            fmt=format,
+        )
+    except Exception as err:
+        await ctx.respond(f"⚠️ ログ設定の更新に失敗しました: {err}", ephemeral=True)
+        return
+
+    sample_fmt = routes.get("videoinfo" if category == "all" else category, {}).get("format", "text")
+    warn = _missing_bot_perms_warning(channel, require_embed=(sample_fmt == "embed"))
+    cat_label = "すべてのカテゴリ" if category == "all" else LOG_CATEGORIES.get(category, category)
+    state_label = "ON" if enabled else "OFF"
+    await ctx.respond(
+        f"✅ **{cat_label}** の配信設定を更新しました。\n"
+        f"• 状態: `{state_label}` / 送信先: {channel.mention} / 形式: `{sample_fmt}`{warn}",
+        ephemeral=True,
+    )
+
+
+@log_config_group.command(name="toggle", description="ログカテゴリの配信を ON / OFF します")
+async def log_config_toggle(
+    ctx: discord.ApplicationContext,
+    category: discord.Option(str, "ログカテゴリ", choices=_CATEGORY_CHOICES_WITH_ALL),
+    enabled: discord.Option(bool, "有効にするか"),
+):
+    if not _is_guild_admin(ctx):
+        await ctx.respond("⚠️ このコマンドはサーバー管理者のみ実行できます。", ephemeral=True)
+        return
+
+    try:
+        await asyncio.to_thread(
+            guild_store.set_log_route,
+            ctx.guild.id,
+            category,
+            enabled=bool(enabled),
+        )
+    except Exception as err:
+        await ctx.respond(f"⚠️ ログ設定の切替に失敗しました: {err}", ephemeral=True)
+        return
+
+    cat_label = "すべてのカテゴリ" if category == "all" else LOG_CATEGORIES.get(category, category)
+    await ctx.respond(
+        f"✅ **{cat_label}** のBot配信を **{'ON' if enabled else 'OFF'}** にしました。",
+        ephemeral=True,
+    )
+
+
+@log_config_group.command(name="format", description="ログの表示形式 (text / embed) を変更します")
+async def log_config_format(
+    ctx: discord.ApplicationContext,
+    category: discord.Option(str, "ログカテゴリ", choices=_CATEGORY_CHOICES_WITH_ALL),
+    format: discord.Option(str, "表示形式", choices=_FORMAT_CHOICES),
+):
+    if not _is_guild_admin(ctx):
+        await ctx.respond("⚠️ このコマンドはサーバー管理者のみ実行できます。", ephemeral=True)
+        return
+
+    try:
+        await asyncio.to_thread(
+            guild_store.set_log_route,
+            ctx.guild.id,
+            category,
+            fmt=format,
+        )
+    except Exception as err:
+        await ctx.respond(f"⚠️ 出力形式の更新に失敗しました: {err}", ephemeral=True)
+        return
+
+    cat_label = "すべてのカテゴリ" if category == "all" else LOG_CATEGORIES.get(category, category)
+    await ctx.respond(
+        f"✅ **{cat_label}** の表示形式を `{format}` に変更しました。",
+        ephemeral=True,
+    )
+
+
+@log_config_group.command(name="template", description="動画紹介ログ (videoinfo) のテンプレートを設定または初期化します")
+async def log_config_template(
+    ctx: discord.ApplicationContext,
+    template: discord.Option(
+        str,
+        "テンプレート文字列（{title},{id},{url},{length},{view},{comment},{mylist},{username}。省略または reset で初期化）",
+        required=False,
+    ) = None,
+):
+    if not _is_guild_admin(ctx):
+        await ctx.respond("⚠️ このコマンドはサーバー管理者のみ実行できます。", ephemeral=True)
+        return
+
+    is_reset = template is None or template.strip().lower() in ("", "reset", "default")
+    if not is_reset and len(template) > 1000:
+        await ctx.respond("⚠️ テンプレートは1000文字以内で指定してください。", ephemeral=True)
+        return
+
+    try:
+        await asyncio.to_thread(
+            guild_store.set_log_route,
+            ctx.guild.id,
+            "videoinfo",
+            template=None if is_reset else template,
+            clear_template=is_reset,
+        )
+    except Exception as err:
+        await ctx.respond(f"⚠️ テンプレートの更新に失敗しました: {err}", ephemeral=True)
+        return
+
+    if is_reset:
+        await ctx.respond(
+            f"✅ 動画紹介ログ (`videoinfo`) のテンプレートを初期値にリセットしました。\n```\n{DEFAULT_VIDEOINFO_TEMPLATE}\n```",
+            ephemeral=True,
+        )
+    else:
+        await ctx.respond(
+            f"✅ 動画紹介ログ (`videoinfo`) のテンプレートを更新しました。\n```\n{template}\n```",
+            ephemeral=True,
+        )
+
+
+@log_config_group.command(name="remove", description="ログカテゴリの配信設定を削除します")
+async def log_config_remove(
+    ctx: discord.ApplicationContext,
+    category: discord.Option(str, "削除するログカテゴリ", choices=_CATEGORY_CHOICES_WITH_ALL),
+):
+    if not _is_guild_admin(ctx):
+        await ctx.respond("⚠️ このコマンドはサーバー管理者のみ実行できます。", ephemeral=True)
+        return
+
+    try:
+        await asyncio.to_thread(guild_store.reset_log_route, ctx.guild.id, category)
+    except Exception as err:
+        await ctx.respond(f"⚠️ 設定の削除に失敗しました: {err}", ephemeral=True)
+        return
+
+    cat_label = "すべてのカテゴリ" if category == "all" else LOG_CATEGORIES.get(category, category)
+    await ctx.respond(f"✅ **{cat_label}** のBotログ配信設定を削除しました。", ephemeral=True)
+
+
+@log_config_group.command(name="show", description="現在の一般向けログ配信設定を表示します")
+async def log_config_show(ctx: discord.ApplicationContext):
+    if not _is_guild_admin(ctx):
+        await ctx.respond("⚠️ このコマンドはサーバー管理者のみ実行できます。", ephemeral=True)
+        return
+
+    await asyncio.to_thread(guild_store.refresh, True)
+    settings = guild_store.get_guild_settings(ctx.guild.id)
+    routes = settings.get("log_routes", {})
+
+    embed = discord.Embed(
+        title="📢 一般向けログ配信設定 (Bot経由)",
+        description="※ broadcast 本体の Webhook 送信機能とは独立して併用できます。",
+        color=discord.Color.teal(),
+    )
+    for key, label in LOG_CATEGORIES.items():
+        cfg = routes.get(key)
+        if not cfg:
+            embed.add_field(name=f"{label} (`{key}`)", value="状態: `未設定 (OFF)`", inline=False)
+            continue
+        state = "🟢 ON" if cfg.get("enabled") else "⚪ OFF"
+        cid = cfg.get("channel_id")
+        ch_disp = f"<#{cid}> (`{cid}`)" if cid else "未設定"
+        fmt = cfg.get("format", "text")
+        lines = [f"状態: {state} | 送信先: {ch_disp} | 形式: `{fmt}`"]
+        if key == "videoinfo" and cfg.get("template"):
+            tpl_preview = cfg["template"] if len(cfg["template"]) <= 120 else cfg["template"][:120] + "..."
+            lines.append(f"テンプレート: `{tpl_preview}`")
+        embed.add_field(name=f"{label} (`{key}`)", value="\n".join(lines), inline=False)
+
+    await ctx.respond(embed=embed, ephemeral=True)
+
+
+@log_config_group.command(name="test", description="現在の設定でテスト通知を送信します")
+async def log_config_test(
+    ctx: discord.ApplicationContext,
+    category: discord.Option(str, "テストするカテゴリ", choices=_CATEGORY_CHOICES, required=False) = "videoinfo",
+):
+    if not _is_guild_admin(ctx):
+        await ctx.respond("⚠️ このコマンドはサーバー管理者のみ実行できます。", ephemeral=True)
+        return
+
+    await asyncio.to_thread(guild_store.refresh, True)
+    settings = guild_store.get_guild_settings(ctx.guild.id)
+    route = settings.get("log_routes", {}).get(category)
+    if not route or not route.get("channel_id"):
+        await ctx.respond(
+            f"⚠️ カテゴリ `{category}` の送信先チャンネルが設定されていません。先に `/log-config set` を実行してください。",
+            ephemeral=True,
+        )
+        return
+
+    ch_id = int(route["channel_id"])
+    channel = ctx.guild.get_channel(ch_id) or await client.fetch_channel(ch_id)
+    if getattr(getattr(channel, "guild", None), "id", None) != ctx.guild.id:
+        await ctx.respond("⚠️ 設定されたチャンネルがこのサーバー内に見つかりません。", ephemeral=True)
+        return
+
+    sample_payload = None
+    if category == "videoinfo":
+        sample_payload = {
+            "id": "sm9",
+            "title": "【テスト通知】新・豪血寺一族 -煩悩解放 - レッツゴー！陰陽師",
+            "length": "5:19",
+            "view_counter": 123456,
+            "comment_num": 7890,
+            "mylist_counter": 456,
+            "description": "テスト通知のサンプルデータです。",
+            "user_nickname": "テスト投稿者",
+            "thumbnail_url": "https://nicovideo.cdn.nimg.jp/thumbnails/9/9",
+            "url": "https://nico.ms/sm9",
+        }
+        sample_msg = (
+            "再生中:【テスト通知】新・豪血寺一族 -煩悩解放 - レッツゴー！陰陽師\n"
+            "https://nico.ms/sm9 #sm9\n"
+            "再生時間:5:19 再生数:123456 コメント:7890 マイリスト:456"
+        )
+    else:
+        sample_msg = f"【テスト通知】カテゴリ `{category}` ({LOG_CATEGORIES.get(category, category)}) の配信テストです。"
+
+    try:
+        send_kwargs = build_notification_send_kwargs(category, sample_msg, sample_payload, route, discord)
+        await channel.send(**send_kwargs)
+    except Exception as err:
+        await ctx.respond(f"⚠️ テスト通知の送信に失敗しました: {err}", ephemeral=True)
+        return
+
+    await ctx.respond(f"✅ {channel.mention} に `{category}` のテスト通知を送信しました。", ephemeral=True)

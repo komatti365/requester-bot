@@ -8,7 +8,7 @@ from dataclasses import dataclass
 @dataclass
 class NicoVideo:
     id: str
-    idPattern: re.Pattern[str] = re.compile(r"[sn]m[0-9]+")
+    idPattern: re.Pattern[str] = re.compile(r"(?:sm|nm|ss)[0-9]+")
     errorVideoId: Optional[str] = "sm0"
 
     infoApiPrefix: str = "https://ext.nicovideo.jp/api/getthumbinfo/"

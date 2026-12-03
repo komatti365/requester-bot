@@ -70,3 +70,32 @@ def test_genre():
         assert video.genre == "未設定"
     for video in invalidVideos + deletedVideos:
         assert video.genre is None
+
+
+def test_ss_prefix_video_id_supported():
+    from unittest.mock import Mock, patch
+
+    xml_body = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <nicovideo_thumb_response status="ok">
+      <thumb>
+        <video_id>ss47103572</video_id>
+        <title>Test SS Video</title>
+        <watch_url>https://www.nicovideo.jp/watch/ss47103572</watch_url>
+        <thumbnail_url>https://nicovideo.cdn.nimg.jp/thumbnails/47103572/47103572</thumbnail_url>
+        <length>0:53</length>
+        <genre>\xe9\x9f\xb3\xe6\xa5\xbd\xe3\x83\xbb\xe3\x82\xb5\xe3\x82\xa6\xe3\x83\xb3\xe3\x83\x89</genre>
+        <tags><tag>VOCALOID</tag></tags>
+      </thumb>
+    </nicovideo_thumb_response>"""
+    mock_resp = Mock()
+    mock_resp.content = xml_body
+    mock_resp.raise_for_status.return_value = None
+
+    with patch("requester.nicoVideo.get", return_value=mock_resp) as mock_get:
+        video = nv.NicoVideo("https://www.nicovideo.jp/watch/ss47103572")
+
+    mock_get.assert_called_once()
+    assert str(video) == "ss47103572"
+    assert video.isExists is True
+    assert video.lengthSeconds == 53
+    assert video.tags == ["VOCALOID"]
